@@ -1,9 +1,10 @@
+# robodriver_robot_realman_aio_ros1/robot.py
+
 import time
 from functools import cached_property
 from typing import Any
 
 import numpy as np
-import rospy
 import logging_mp
 
 from lerobot.cameras import make_cameras_from_configs
@@ -22,22 +23,18 @@ class RealmanAioRos1Robot(Robot):
     name = "realman_aio_ros1"
 
     def __init__(self, config: RealmanAioRos1RobotConfig):
-        # ROS1：不需要 rclpy.init()，init_node 一般在 node 里做
         super().__init__(config)
         self.config = config
         self.robot_type = self.config.type
         self.use_videos = self.config.use_videos
         self.microphones = self.config.microphones
 
-        # 这里的 leader_motors / follower_motors 可以是按组件分组的 dict
-        # （比如 {"leader_arm": {...}, "left_arm": {...}}）
         self.leader_motors = config.leader_motors
         self.follower_motors = config.follower_motors
         self.cameras = make_cameras_from_configs(self.config.cameras)
 
         self.connect_excluded_cameras = ["image_pika_pose"]
 
-        # 名字还是 robot_ros2_node，不改结构，只是内部实现是 ROS1 node
         self.robot_ros2_node = RealmanAioRos1Node()
         self.robot_ros2_node.start()
 
@@ -94,19 +91,20 @@ class RealmanAioRos1Robot(Robot):
         if self.connected:
             raise DeviceAlreadyConnectedError(f"{self} already connected")
 
-        # 约定：node 里有 recv_images / recv_follower / recv_leader
+        node = self.robot_ros2_node
+
         conditions = [
             # 摄像头图像
             (
                 lambda: all(
-                    name in self.robot_ros2_node.recv_images
+                    name in node.recv_images
                     for name in self.cameras
                     if name not in self.connect_excluded_cameras
                 ),
                 lambda: [
                     name
                     for name in self.cameras
-                    if name not in self.robot_ros2_node.recv_images
+                    if name not in node.recv_images
                     and name not in self.connect_excluded_cameras
                 ],
                 "等待摄像头图像超时",
@@ -114,26 +112,26 @@ class RealmanAioRos1Robot(Robot):
             # 主臂
             (
                 lambda: all(
-                    any(name in key for key in self.robot_ros2_node.recv_leader)
+                    any(name in key for key in node.recv_leader)
                     for name in self.leader_motors
                 ),
                 lambda: [
                     name
                     for name in self.leader_motors
-                    if not any(name in key for key in self.robot_ros2_node.recv_leader)
+                    if not any(name in key for key in node.recv_leader)
                 ],
                 "等待主臂数据超时",
             ),
             # 从臂
             (
                 lambda: all(
-                    any(name in key for key in self.robot_ros2_node.recv_follower)
+                    any(name in key for key in node.recv_follower)
                     for name in self.follower_motors
                 ),
                 lambda: [
                     name
                     for name in self.follower_motors
-                    if not any(name in key for key in self.robot_ros2_node.recv_follower)
+                    if not any(name in key for key in node.recv_follower)
                 ],
                 "等待从臂数据超时",
             ),
@@ -201,7 +199,7 @@ class RealmanAioRos1Robot(Robot):
             cam_received = [
                 name
                 for name in self.cameras
-                if name in self.robot_ros2_node.recv_images
+                if name in node.recv_images
                 and name not in self.connect_excluded_cameras
             ]
             success_messages.append(f"摄像头: {', '.join(cam_received)}")
@@ -210,7 +208,7 @@ class RealmanAioRos1Robot(Robot):
             leader_received = [
                 name
                 for name in self.leader_motors
-                if any(name in key for key in self.robot_ros2_node.recv_leader)
+                if any(name in key for key in node.recv_leader)
             ]
             success_messages.append(f"主臂数据: {', '.join(leader_received)}")
 
@@ -218,7 +216,7 @@ class RealmanAioRos1Robot(Robot):
             follower_received = [
                 name
                 for name in self.follower_motors
-                if any(name in key for key in self.robot_ros2_node.recv_follower)
+                if any(name in key for key in node.recv_follower)
             ]
             success_messages.append(f"从臂数据: {', '.join(follower_received)}")
 
@@ -259,12 +257,11 @@ class RealmanAioRos1Robot(Robot):
         start = time.perf_counter()
         obs_dict: dict[str, Any] = {}
 
-        # ---- 逐组件展开，然后逐 joint 填入 ----
-        for comp_name, joints in self.follower_motors.items():
+        node = self.robot_ros2_node
 
-            # node 中按组件名存放关节数组，例如：
-            # self.recv_follower["follower_arm"] = np.array([... joints ...])
-            vec = self.robot_ros2_node.recv_follower.get(comp_name)
+        # follower joints
+        for comp_name, joints in self.follower_motors.items():
+            vec = node.recv_follower.get(comp_name)
             if vec is None:
                 continue
 
@@ -278,10 +275,10 @@ class RealmanAioRos1Robot(Robot):
         dt_ms = (time.perf_counter() - start) * 1e3
         logger.debug(f"{self} read follower state: {dt_ms:.1f} ms")
 
-        # ---- 摄像头图像保持不变 ----
+        # camera images
         for cam_key, _cam in self.cameras.items():
             start = time.perf_counter()
-            for name, val in self.robot_ros2_node.recv_images.items():
+            for name, val in node.recv_images.items():
                 if cam_key == name or cam_key in name:
                     obs_dict[cam_key] = val
                     break
@@ -297,11 +294,10 @@ class RealmanAioRos1Robot(Robot):
         start = time.perf_counter()
         act_dict: dict[str, Any] = {}
 
-        # ---- 逐组件展开，然后逐 joint 填入 ----
-        for comp_name, joints in self.leader_motors.items():
+        node = self.robot_ros2_node
 
-            # node 中按组件名存放关节数组
-            vec = self.robot_ros2_node.recv_leader.get(comp_name)
+        for comp_name, joints in self.leader_motors.items():
+            vec = node.recv_leader.get(comp_name)
             if vec is None:
                 continue
 
@@ -329,7 +325,7 @@ class RealmanAioRos1Robot(Robot):
         goal_joint = [val for _key, val in action.items()]
         goal_joint_numpy = np.array(goal_joint, dtype=np.float32)
 
-
+        # 当前 ZMQ Node 没有实现下行控制，如果以后需要，可以在 node 中加一个 ZMQ PUB
         if hasattr(self.robot_ros2_node, "ros2_send"):
             self.robot_ros2_node.ros2_send("action_joint", goal_joint_numpy)
 

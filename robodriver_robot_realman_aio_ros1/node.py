@@ -3,14 +3,10 @@
 import threading
 from typing import Dict
 
-import cv2
+import cv2  
 import numpy as np
-
-import rclpy
-from rclpy.node import Node
-from sensor_msgs.msg import Image, JointState
-from geometry_msgs.msg import Pose, PoseStamped
-from nav_msgs.msg import Odometry
+import zmq
+import pickle
 
 import logging_mp
 
@@ -18,8 +14,6 @@ logger = logging_mp.get_logger(__name__)
 
 CONNECT_TIMEOUT_FRAME = 10
 
-
-# 由生成脚本根据 JSON 自动生成
 NODE_CONFIG = {
     "leader_joint_topics": {
         "leader_left_joints": {
@@ -66,388 +60,51 @@ NODE_CONFIG = {
 }
 
 
-class RealmanAioRos1Node(Node):
+class RealmanAioRos1Node:
     """
-    ROS2 → 本地数据存储（无 ZMQ，无 Dora）
-    leader / follower / camera 多 topic，按 JSON 配置自动订阅。
+    第 2 部分：ZMQ → 本地数据存储
+    - 不再依赖 ROS1 / ROS2
+    - 通过 ZMQ SUB 接收第一个进程发来的数据
+    - 提供 recv_images / recv_follower / recv_leader 给 Robot 调用
     """
 
     def __init__(
         self,
+        zmq_endpoint: str = "tcp://127.0.0.1:6000",
         leader_joint_topics: Dict[str, Dict[str, str]] = NODE_CONFIG["leader_joint_topics"],
         follower_joint_topics: Dict[str, Dict[str, str]] = NODE_CONFIG["follower_joint_topics"],
         camera_topics: Dict[str, Dict[str, str]] = NODE_CONFIG["camera_topics"],
     ):
-        super().__init__("realman_aio_ros1_direct")
-
-        # ---- 从参数 / NODE_CONFIG 中拿配置 ----
         self.leader_joint_cfgs = leader_joint_topics or {}
         self.follower_joint_cfgs = follower_joint_topics or {}
         self.camera_cfgs = camera_topics or {}
 
-        if not self.leader_joint_cfgs:
-            raise RuntimeError("leader_joint_topics is empty")
-        if not self.follower_joint_cfgs:
-            raise RuntimeError("follower_joint_topics is empty")
-
-        # 相机 topic 简化一个 name -> topic 的 dict
-        self.camera_topics: Dict[str, str] = {
-            name: info["topic"] for name, info in self.camera_cfgs.items()
-        }
-
-        # ---- 各种缓存 ----
         self.recv_images: Dict[str, np.ndarray] = {}
         self.recv_images_status: Dict[str, int] = {}
 
-        self.recv_follower: Dict[str, float] = {}
+        self.recv_follower: Dict[str, np.ndarray] = {}
         self.recv_follower_status: Dict[str, int] = {}
 
-        self.recv_leader: Dict[str, float] = {}
+        self.recv_leader: Dict[str, np.ndarray] = {}
         self.recv_leader_status: Dict[str, int] = {}
 
         self.lock = threading.Lock()
         self.running = False
 
 
-        # ---- follower side: 订阅所有 follower_joint_topics ----
-        for comp_name, cfg in self.follower_joint_cfgs.items():
-            topic = cfg["topic"]
-            msg_name = cfg.get("msg", "JointState")
+        self._ctx = zmq.Context.instance()
+        self._socket = self._ctx.socket(zmq.SUB)
+        self._socket.connect(zmq_endpoint)
+        self._socket.setsockopt_string(zmq.SUBSCRIBE, "")
 
-            if msg_name == "JointState":
-                msg_cls = JointState
-                callback = lambda msg, cname=comp_name: self._joint_callback_follower(
-                    cname, msg
-                )
-            elif msg_name == "Pose":
-                msg_cls = Pose
-                callback = lambda msg, cname=comp_name: self._pose_callback_follower(
-                    cname, msg
-                )
-            elif msg_name == "PoseStamped":
-                msg_cls = PoseStamped
-                callback = lambda msg, cname=comp_name: self._pose_callback_follower(
-                    cname, msg
-                )
-            elif msg_name == "Odometry":
-                msg_cls = Odometry
-                callback = lambda msg, cname=comp_name: self._odom_callback_follower(
-                    cname, msg
-                )
-            else:
-                raise RuntimeError(f"Unsupported follower msg type: {msg_name}")
+        logger.info(f"[ZMQ Node] RealmanAioRos1Node connected to {zmq_endpoint}")
 
-            self.create_subscription(
-                msg_cls,
-                topic,
-                callback,
-                10,
-            )
-            logger.info(
-                f"[Direct] Follower subscriber '{comp_name}' at {topic} ({msg_name})"
-            )
-
-        # ---- leader side: 订阅所有 leader_joint_topics ----
-        for comp_name, cfg in self.leader_joint_cfgs.items():
-            topic = cfg["topic"]
-            msg_name = cfg.get("msg", "JointState")
-
-            if msg_name == "JointState":
-                msg_cls = JointState
-                callback = lambda msg, cname=comp_name: self._joint_callback_leader(
-                    cname, msg
-                )
-            elif msg_name == "Pose":
-                msg_cls = Pose
-                callback = lambda msg, cname=comp_name: self._pose_callback_leader(
-                    cname, msg
-                )
-            elif msg_name == "PoseStamped":
-                msg_cls = PoseStamped
-                callback = lambda msg, cname=comp_name: self._pose_callback_follower(
-                    cname, msg
-                )
-            elif msg_name == "Odometry":
-                msg_cls = Odometry
-                callback = lambda msg, cname=comp_name: self._odom_callback_leader(
-                    cname, msg
-                )
-            else:
-                raise RuntimeError(f"Unsupported leader msg type: {msg_name}")
-
-            self.create_subscription(
-                msg_cls,
-                topic,
-                callback,
-                10,
-            )
-            logger.info(
-                f"[Direct] Leader subscriber '{comp_name}' at {topic} ({msg_name})"
-            )
-
-        # ---- cameras: 订阅所有 camera_topics（目前只支持 Image）----
-        self.camera_subs = []
-        for cam_name, cfg in self.camera_cfgs.items():
-            topic = cfg["topic"]
-            msg_name = cfg.get("msg", "Image")
-
-            if msg_name != "Image":
-                raise RuntimeError(f"Unsupported camera msg type: {msg_name}")
-
-            sub = self.create_subscription(
-                Image,
-                topic,
-                lambda msg, cname=cam_name: self._image_callback(cname, msg),
-                10,
-            )
-            self.camera_subs.append(sub)
-            logger.info(f"[Direct] Camera '{cam_name}' subscribed: {topic} ({msg_name})")
-
-        logger.info("[Direct] READY (ROS2 callbacks active).")
-
-    # ======================
-    # callbacks
-    # ======================
-
-    def _image_callback(self, cam_name: str, msg: Image):
-        try:
-            with self.lock:
-                event_id = f"{cam_name}"
-
-                data = np.frombuffer(msg.data, dtype=np.uint8)
-                h, w = msg.height, msg.width
-                encoding = msg.encoding.lower()
-
-                frame = None
-                try:
-                    if encoding == "bgr8":
-                        frame = data.reshape((h, w, 3))
-                        frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                    elif encoding == "rgb8":
-                        frame = data.reshape((h, w, 3))
-                    elif encoding in ["jpeg", "jpg", "png", "bmp", "webp"]:
-                        frame = cv2.imdecode(data, cv2.IMREAD_COLOR)
-                    
-                except Exception as e:
-                    logger.error(f"Image decode error ({encoding}): {e}")
-
-                if frame is not None:
-                    self.recv_images[event_id] = frame
-                    self.recv_images_status[event_id] = CONNECT_TIMEOUT_FRAME
-
-        except Exception as e:
-            logger.error(f"Image callback error ({cam_name}): {e}")
-
-    # ---------- JointState ----------
-
-    def _joint_callback_follower(self, comp_name: str, msg: JointState):
-        try:
-            with self.lock:
-                event_id = comp_name
-                values = np.array(msg.position, dtype=float)  # shape (6,)
-                self.recv_follower[event_id] = values
-                self.recv_follower_status[event_id] = CONNECT_TIMEOUT_FRAME
-        except Exception as e:
-            logger.error(f"Joint callback error (follower:{comp_name}): {e}")
-
-    def _joint_callback_leader(self, comp_name: str, msg: JointState):
-        try:
-            with self.lock:
-                event_id = comp_name
-                values = np.array(msg.position, dtype=float)
-                self.recv_leader[event_id] = values
-                self.recv_leader_status[event_id] = CONNECT_TIMEOUT_FRAME
-        except Exception as e:
-            logger.error(f"Joint callback error (leader:{comp_name}): {e}")
-
-        # ---------- Pose ----------
-
-    def _pose_callback_follower(self, comp_name: str, msg: Pose):
-        """
-        follower 侧 Pose 回调
-        合并 position + orientation -> [px, py, pz, qx, qy, qz, qw]
-        """
-        try:
-            with self.lock:
-                vec = np.array(
-                    [
-                        msg.position.x,
-                        msg.position.y,
-                        msg.position.z,
-                        msg.orientation.x,
-                        msg.orientation.y,
-                        msg.orientation.z,
-                        msg.orientation.w,
-                    ],
-                    dtype=float,
-                )
-                event_id = f"{comp_name}"
-                self.recv_follower[event_id] = vec
-                self.recv_follower_status[event_id] = CONNECT_TIMEOUT_FRAME
-        except Exception as e:
-            logger.error(f"Pose callback error (follower:{comp_name}): {e}")
-
-    def _pose_callback_leader(self, comp_name: str, msg: Pose):
-        """
-        leader 侧 Pose 回调
-        合并 position + orientation -> [px, py, pz, qx, qy, qz, qw]
-        """
-        try:
-            with self.lock:
-                vec = np.array(
-                    [
-                        msg.position.x,
-                        msg.position.y,
-                        msg.position.z,
-                        msg.orientation.x,
-                        msg.orientation.y,
-                        msg.orientation.z,
-                        msg.orientation.w,
-                    ],
-                    dtype=float,
-                )
-                event_id = f"{comp_name}"
-                self.recv_leader[event_id] = vec
-                self.recv_leader_status[event_id] = CONNECT_TIMEOUT_FRAME
-        except Exception as e:
-            logger.error(f"Pose callback error (leader:{comp_name}): {e}")
-    
-    def _pose_stamped_callback_follower(self, comp_name: str, msg: PoseStamped):
-        """
-        follower 侧 PoseStamped 回调
-        合并 position + orientation -> 7维向量
-        """
-        try:
-            with self.lock:
-                pose = msg.pose  # Pose 对象
-                vec = np.array(
-                    [
-                        pose.position.x,
-                        pose.position.y,
-                        pose.position.z,
-                        pose.orientation.x,
-                        pose.orientation.y,
-                        pose.orientation.z,
-                        pose.orientation.w,
-                    ],
-                    dtype=float,
-                )
-                event_id = comp_name
-                self.recv_follower[event_id] = vec
-                self.recv_follower_status[event_id] = CONNECT_TIMEOUT_FRAME
-        except Exception as e:
-            logger.error(f"PoseStamped callback error (follower:{comp_name}): {e}")
-
-    def _pose_stamped_callback_leader(self, comp_name: str, msg: PoseStamped):
-        """
-        leader 侧 PoseStamped 回调
-        合并 position + orientation -> 7维向量
-        """
-        try:
-            with self.lock:
-                pose = msg.pose
-                vec = np.array(
-                    [
-                        pose.position.x,
-                        pose.position.y,
-                        pose.position.z,
-                        pose.orientation.x,
-                        pose.orientation.y,
-                        pose.orientation.z,
-                        pose.orientation.w,
-                    ],
-                    dtype=float,
-                )
-                event_id = comp_name
-                self.recv_leader[event_id] = vec
-                self.recv_leader_status[event_id] = CONNECT_TIMEOUT_FRAME
-        except Exception as e:
-            logger.error(f"PoseStamped callback error (leader:{comp_name}): {e}")
+        self.spin_thread = None
 
 
-    # ---------- Odometry ----------
-
-    def _odom_callback_follower(self, comp_name: str, msg: Odometry):
-        """
-        follower 侧 Odometry 回调
-        合并:
-          - pose.position        (3)
-          - pose.orientation     (4)
-          - twist.linear         (3)
-          - twist.angular        (3)
-        -> 13 维向量
-        """
-        try:
-            with self.lock:
-                vec = np.array(
-                    [
-                        # position
-                        msg.pose.pose.position.x,
-                        msg.pose.pose.position.y,
-                        msg.pose.pose.position.z,
-                        # orientation
-                        msg.pose.pose.orientation.x,
-                        msg.pose.pose.orientation.y,
-                        msg.pose.pose.orientation.z,
-                        msg.pose.pose.orientation.w,
-                        # linear velocity
-                        msg.twist.twist.linear.x,
-                        msg.twist.twist.linear.y,
-                        msg.twist.twist.linear.z,
-                        # angular velocity
-                        msg.twist.twist.angular.x,
-                        msg.twist.twist.angular.y,
-                        msg.twist.twist.angular.z,
-                    ],
-                    dtype=float,
-                )
-                event_id = f"{comp_name}"
-                self.recv_follower[event_id] = vec
-                self.recv_follower_status[event_id] = CONNECT_TIMEOUT_FRAME
-        except Exception as e:
-            logger.error(f"Odometry callback error (follower:{comp_name}): {e}")
-
-    def _odom_callback_leader(self, comp_name: str, msg: Odometry):
-        """
-        leader 侧 Odometry 回调
-        同上，合成 13 维向量
-        """
-        try:
-            with self.lock:
-                vec = np.array(
-                    [
-                        # position
-                        msg.pose.pose.position.x,
-                        msg.pose.pose.position.y,
-                        msg.pose.pose.position.z,
-                        # orientation
-                        msg.pose.pose.orientation.x,
-                        msg.pose.pose.orientation.y,
-                        msg.pose.pose.orientation.z,
-                        msg.pose.pose.orientation.w,
-                        # linear velocity
-                        msg.twist.twist.linear.x,
-                        msg.twist.twist.linear.y,
-                        msg.twist.twist.linear.z,
-                        # angular velocity
-                        msg.twist.twist.angular.x,
-                        msg.twist.twist.angular.y,
-                        msg.twist.twist.angular.z,
-                    ],
-                    dtype=float,
-                )
-                event_id = f"{comp_name}"
-                self.recv_leader[event_id] = vec
-                self.recv_leader_status[event_id] = CONNECT_TIMEOUT_FRAME
-        except Exception as e:
-            logger.error(f"Odometry callback error (leader:{comp_name}): {e}")
-
-    # ======================
-    # spin 线程控制
-    # ======================
 
     def start(self):
-        """启动 ROS2 spin 线程"""
+        """启动 ZMQ 接收线程（兼容原来的 start 接口）"""
         if self.running:
             return
 
@@ -455,24 +112,81 @@ class RealmanAioRos1Node(Node):
         self.spin_thread = threading.Thread(target=self._spin_loop, daemon=True)
         self.spin_thread.start()
 
-        logger.info("[ROS2] Node started (spin thread running)")
+        logger.info("[ZMQ Node] Node started (receiver thread running)")
 
     def _spin_loop(self):
-        """独立线程执行 ROS2 spin"""
-        try:
-            rclpy.spin(self)
-        except Exception as e:
-            logger.error(f"[ROS2] Spin error: {e}")
+        poller = zmq.Poller()
+        poller.register(self._socket, zmq.POLLIN)
+
+        while self.running:
+            try:
+                socks = dict(poller.poll(timeout=100))  # 100 ms
+            except zmq.ZMQError as e:
+                logger.error(f"[ZMQ Node] Poll error: {e}")
+                break
+
+            if self._socket in socks and socks[self._socket] == zmq.POLLIN:
+                try:
+                    topic_b, payload_b = self._socket.recv_multipart(flags=zmq.NOBLOCK)
+                except zmq.Again:
+                    continue
+                except Exception as e:
+                    logger.error(f"[ZMQ Node] recv_multipart error: {e}")
+                    continue
+
+                try:
+                    payload = pickle.loads(payload_b)
+                    self._handle_payload(payload)
+                except Exception as e:
+                    logger.error(f"[ZMQ Node] payload decode error: {e}")
+
+
 
     def stop(self):
-        """停止 ROS2"""
+        """停止 ZMQ 接收线程（兼容原来的 stop 接口）"""
         if not self.running:
             return
 
         self.running = False
-        rclpy.shutdown()
 
-        if getattr(self, "spin_thread", None):
+        if self.spin_thread is not None:
             self.spin_thread.join(timeout=1.0)
 
-        logger.info("[ROS2] Node stopped.")
+        try:
+            self._socket.close(0)
+        except Exception:
+            pass
+
+        logger.info("[ZMQ Node] Node stopped.")
+
+
+    def _handle_payload(self, payload: dict):
+        kind = payload.get("kind")
+        name = payload.get("name")
+
+        if kind is None or name is None:
+            return
+
+        with self.lock:
+            if kind == "camera":
+                frame = payload.get("frame")
+                if frame is not None:
+                    self.recv_images[name] = frame
+                    self.recv_images_status[name] = CONNECT_TIMEOUT_FRAME
+
+            elif kind.startswith("follower_"):
+                values = payload.get("values")
+                if values is not None:
+                    vec = np.asarray(values, dtype=float)
+                    self.recv_follower[name] = vec
+                    self.recv_follower_status[name] = CONNECT_TIMEOUT_FRAME
+
+            elif kind.startswith("leader_"):
+                values = payload.get("values")
+                if values is not None:
+                    vec = np.asarray(values, dtype=float)
+                    self.recv_leader[name] = vec
+                    self.recv_leader_status[name] = CONNECT_TIMEOUT_FRAME
+
+            else:
+                logger.debug(f"[ZMQ Node] Unhandled kind={kind}, name={name}")
