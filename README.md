@@ -19,18 +19,6 @@ conda activate robodriver
 pip install -e .
 ```
 
-`pyproject.toml` 中声明的依赖为：
-
-- `numpy`
-- `pyzmq`
-- `opencv-python`
-- `logging_mp`
-
-> ⚠️ ROS1 (`rospy`, `sensor_msgs` 等) 不通过 pip 安装，  
-> 需要单独安装 ROS1 并在终端中 `source` 相应的 setup 脚本。
-
----
-
 ## 2. Start Collecting / 开始采集数据
 
 ### 2.1 Activate environment / 激活环境
@@ -71,75 +59,7 @@ python robodriver/scripts/run.py   --robot.type=realman_aio_ros1
 ```
 
 
-## 3. Configuration / 配置说明
-
-### 3.1 ROS1 Topics (NODE_CONFIG) / ROS1 话题配置
-
-Default ROS1 topic configuration is in:
-
-```text
-robodriver_robot_realman_aio_ros1/node.py
-```
-
-The `NODE_CONFIG` structure looks like:
-
-```python
-NODE_CONFIG = {
-    "leader_joint_topics": {
-        "leader_left_joints": {
-            "topic": "/arm_left/gripper_states",
-            "msg": "JointState"
-        },
-        "leader_right_joints": {
-            "topic": "/arm_right/joint_states",
-            "msg": "JointState"
-        }
-    },
-    "follower_joint_topics": {
-        "left_arm": {
-            "topic": "/arm_left/end_effector_pose",
-            "msg": "PoseStamped"
-        },
-        "right_arm": {
-            "topic": "/arm_right/end_effector_pose",
-            "msg": "PoseStamped"
-        },
-        "follower_left_joints": {
-            "topic": "/arm_left/gripper_states",
-            "msg": "JointState"
-        },
-        "follower_right_joints": {
-            "topic": "/arm_right/joint_states",
-            "msg": "JointState"
-        }
-    },
-    "camera_topics": {
-        "image_top": {
-            "topic": "/camera_top/color/image_raw",
-            "msg": "Image"
-        },
-        "image_left": {
-            "topic": "/camera_left/color/image_raw",
-            "msg": "Image"
-        },
-        "image_right": {
-            "topic": "/camera_right/color/image_raw",
-            "msg": "Image"
-        }
-    }
-}
-```
-
-- `topic` is the actual ROS1 topic name.  
-- `msg` is the ROS1 message type.
-
-`topic` 为实际 ROS1 话题名，`msg` 为对应的 ROS1 消息类型。  
-如果你的 Realman 系统使用了不同的 topic，只需要修改这里即可。
-
----
-
-
-## 5. Notes / 注意事项
+## 3. Notes / 注意事项
 
 - Make sure the ROS1 bridge (`ros1_zmq_bridge.py`) is running **before** starting RoboDriver.  
   启动 RoboDriver 前，请确保 ROS1 → ZMQ 桥接脚本已经在运行。  
