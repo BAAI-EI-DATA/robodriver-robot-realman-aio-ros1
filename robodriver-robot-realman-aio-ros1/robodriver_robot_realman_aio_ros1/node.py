@@ -17,7 +17,7 @@ CONNECT_TIMEOUT_FRAME = 10
 NODE_CONFIG = {
     "leader_joint_topics": {
         "leader_left_joints": {
-            "topic": "/arm_left/gripper_states",
+            "topic": "/arm_left/joint_states",
             "msg": "JointState"
         },
         "leader_right_joints": {
@@ -35,7 +35,7 @@ NODE_CONFIG = {
             "msg": "PoseStamped"
         },
         "follower_left_joints": {
-            "topic": "/arm_left/gripper_states",
+            "topic": "/arm_left/joint_states",
             "msg": "JointState"
         },
         "follower_right_joints": {

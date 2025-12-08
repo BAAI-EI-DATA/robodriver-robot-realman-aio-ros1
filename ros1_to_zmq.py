@@ -10,6 +10,7 @@
 
 import time
 from typing import Dict
+import threading
 
 import cv2
 import numpy as np
@@ -22,11 +23,56 @@ from geometry_msgs.msg import Pose, PoseStamped
 from nav_msgs.msg import Odometry
 
 import logging_mp
-from robodriver_robot_realman_aio_ros1.node import NODE_CONFIG
 
 logger = logging_mp.get_logger(__name__)
 
 CONNECT_TIMEOUT_FRAME = 10
+
+# 默认的 ROS1 话题配置，如需修改话题名或类型，改这里即可
+NODE_CONFIG = {
+    "leader_joint_topics": {
+        "leader_left_joints": {
+            "topic": "/arm_left/joint_states",
+            "msg": "JointState"
+        },
+        "leader_right_joints": {
+            "topic": "/arm_right/joint_states",
+            "msg": "JointState"
+        }
+    },
+    "follower_joint_topics": {
+        "left_arm": {
+            "topic": "/arm_left/end_effector_pose",
+            "msg": "PoseStamped"
+        },
+        "right_arm": {
+            "topic": "/arm_right/end_effector_pose",
+            "msg": "PoseStamped"
+        },
+        "follower_left_joints": {
+            "topic": "/arm_left/joint_states",
+            "msg": "JointState"
+        },
+        "follower_right_joints": {
+            "topic": "/arm_right/joint_states",
+            "msg": "JointState"
+        }
+    },
+    "camera_topics": {
+        "image_top": {
+            "topic": "/camera_top/color/image_raw",
+            "msg": "Image"
+        },
+        "image_left": {
+            "topic": "/camera_left/color/image_raw",
+            "msg": "Image"
+        },
+        "image_right": {
+            "topic": "/camera_right/color/image_raw",
+            "msg": "Image"
+        }
+    }
+}
 
 
 class RealmanRos1ZmqBridge:
@@ -38,7 +84,7 @@ class RealmanRos1ZmqBridge:
         follower_joint_topics: Dict[str, Dict[str, str]] = NODE_CONFIG["follower_joint_topics"],
         camera_topics: Dict[str, Dict[str, str]] = NODE_CONFIG["camera_topics"],
     ):
-
+        # ---------- ZMQ ----------
         self.ctx = zmq.Context.instance()
         self.socket = self.ctx.socket(zmq.PUB)
 
@@ -49,9 +95,10 @@ class RealmanRos1ZmqBridge:
             self.socket.connect(zmq_endpoint)
             logger.info(f"[ZMQ Bridge] PUB connect to {zmq_endpoint}")
 
-
+        # ---------- ROS1 ----------
         rospy.init_node("realman_ros1_zmq_bridge", anonymous=False)
 
+        # 配置
         self.leader_joint_cfgs = leader_joint_topics or {}
         self.follower_joint_cfgs = follower_joint_topics or {}
         self.camera_cfgs = camera_topics or {}
@@ -61,11 +108,19 @@ class RealmanRos1ZmqBridge:
         if not self.follower_joint_cfgs:
             raise RuntimeError("follower_joint_topics is empty")
 
- 
+        # ---------- 本地缓存 ----------
+        # camera: name -> (frame, timestamp)
         self.recv_images = {}
+        # follower: name -> (vec, kind, timestamp)
         self.recv_follower = {}
+        # leader: name -> (vec, kind, timestamp)
         self.recv_leader = {}
 
+        # 线程同步
+        self.lock = threading.Lock()
+        self.running = True
+
+        # ---------- follower 订阅 ----------
         for comp_name, cfg in self.follower_joint_cfgs.items():
             topic = cfg["topic"]
             msg_name = cfg.get("msg", "JointState")
@@ -88,7 +143,7 @@ class RealmanRos1ZmqBridge:
             rospy.Subscriber(topic, msg_cls, cb, queue_size=10)
             logger.info(f"[Bridge] Follower sub '{comp_name}' @ {topic} ({msg_name})")
 
-
+        # ---------- leader 订阅 ----------
         for comp_name, cfg in self.leader_joint_cfgs.items():
             topic = cfg["topic"]
             msg_name = cfg.get("msg", "JointState")
@@ -111,7 +166,7 @@ class RealmanRos1ZmqBridge:
             rospy.Subscriber(topic, msg_cls, cb, queue_size=10)
             logger.info(f"[Bridge] Leader sub '{comp_name}' @ {topic} ({msg_name})")
 
-
+        # ---------- camera 订阅 ----------
         for cam_name, cfg in self.camera_cfgs.items():
             topic = cfg["topic"]
             msg_name = cfg.get("msg", "Image")
@@ -129,6 +184,15 @@ class RealmanRos1ZmqBridge:
 
         logger.info("[Bridge] ROS1 → ZMQ READY")
 
+        # ---------- 启动轮询发送线程 ----------
+        self.sender_thread = threading.Thread(
+            target=self._send_loop, kwargs={"hz": 30.0}, daemon=True
+        )
+        self.sender_thread.start()
+
+    # ======================
+    # ZMQ helper
+    # ======================
 
     def _send_zmq(self, topic: str, payload: dict):
         try:
@@ -144,6 +208,10 @@ class RealmanRos1ZmqBridge:
         if stamp is None:
             return time.time()
         return stamp.secs + stamp.nsecs * 1e-9
+
+    # ======================
+    # ROS 回调：只更新缓存，不直接发 ZMQ
+    # ======================
 
     def _image_callback(self, cam_name: str, msg: Image):
         try:
@@ -166,53 +234,36 @@ class RealmanRos1ZmqBridge:
             if frame is None:
                 return
 
-            # 调试缓存
-            self.recv_images[cam_name] = frame
+            ts = self._stamp_to_sec(msg)
 
-            payload = {
-                "kind": "camera",
-                "name": cam_name,
-                "timestamp": self._stamp_to_sec(msg),
-                "frame": frame,
-            }
-            topic = f"camera/{cam_name}"
-            self._send_zmq(topic, payload)
+            with self.lock:
+                self.recv_images[cam_name] = (frame, ts)
 
         except Exception as e:
             logger.error(f"[Bridge] Image callback error ({cam_name}): {e}")
 
+    # ---------- JointState ----------
 
     def _joint_callback_follower(self, comp_name: str, msg: JointState):
         try:
             vec = np.array(msg.position, dtype=float)
-            self.recv_follower[comp_name] = vec
-            payload = {
-                "kind": "follower_joint",
-                "name": comp_name,
-                "timestamp": self._stamp_to_sec(msg),
-                "values": vec,
-            }
-            topic = f"follower/{comp_name}"
-            self._send_zmq(topic, payload)
+            ts = self._stamp_to_sec(msg)
+            with self.lock:
+                # kind 标记为 follower_joint
+                self.recv_follower[comp_name] = (vec, "follower_joint", ts)
         except Exception as e:
             logger.error(f"[Bridge] Joint callback error (follower:{comp_name}): {e}")
 
     def _joint_callback_leader(self, comp_name: str, msg: JointState):
         try:
             vec = np.array(msg.position, dtype=float)
-            self.recv_leader[comp_name] = vec
-            payload = {
-                "kind": "leader_joint",
-                "name": comp_name,
-                "timestamp": self._stamp_to_sec(msg),
-                "values": vec,
-            }
-            topic = f"leader/{comp_name}"
-            self._send_zmq(topic, payload)
+            ts = self._stamp_to_sec(msg)
+            with self.lock:
+                self.recv_leader[comp_name] = (vec, "leader_joint", ts)
         except Exception as e:
             logger.error(f"[Bridge] Joint callback error (leader:{comp_name}): {e}")
 
-
+    # ---------- Pose / PoseStamped ----------
 
     def _pose_to_vec(self, pose: Pose):
         return np.array(
@@ -231,64 +282,40 @@ class RealmanRos1ZmqBridge:
     def _pose_callback_follower(self, comp_name: str, msg: Pose):
         try:
             vec = self._pose_to_vec(msg)
-            self.recv_follower[comp_name] = vec
-            payload = {
-                "kind": "follower_pose",
-                "name": comp_name,
-                "timestamp": self._stamp_to_sec(msg),
-                "values": vec,
-            }
-            topic = f"follower/{comp_name}"
-            self._send_zmq(topic, payload)
+            ts = self._stamp_to_sec(msg)
+            with self.lock:
+                self.recv_follower[comp_name] = (vec, "follower_pose", ts)
         except Exception as e:
             logger.error(f"[Bridge] Pose callback error (follower:{comp_name}): {e}")
 
     def _pose_callback_leader(self, comp_name: str, msg: Pose):
         try:
             vec = self._pose_to_vec(msg)
-            self.recv_leader[comp_name] = vec
-            payload = {
-                "kind": "leader_pose",
-                "name": comp_name,
-                "timestamp": self._stamp_to_sec(msg),
-                "values": vec,
-            }
-            topic = f"leader/{comp_name}"
-            self._send_zmq(topic, payload)
+            ts = self._stamp_to_sec(msg)
+            with self.lock:
+                self.recv_leader[comp_name] = (vec, "leader_pose", ts)
         except Exception as e:
             logger.error(f"[Bridge] Pose callback error (leader:{comp_name}): {e}")
 
     def _pose_stamped_callback_follower(self, comp_name: str, msg: PoseStamped):
         try:
             vec = self._pose_to_vec(msg.pose)
-            self.recv_follower[comp_name] = vec
-            payload = {
-                "kind": "follower_pose",
-                "name": comp_name,
-                "timestamp": self._stamp_to_sec(msg),
-                "values": vec,
-            }
-            topic = f"follower/{comp_name}"
-            self._send_zmq(topic, payload)
+            ts = self._stamp_to_sec(msg)
+            with self.lock:
+                self.recv_follower[comp_name] = (vec, "follower_pose", ts)
         except Exception as e:
             logger.error(f"[Bridge] PoseStamped callback error (follower:{comp_name}): {e}")
 
     def _pose_stamped_callback_leader(self, comp_name: str, msg: PoseStamped):
         try:
             vec = self._pose_to_vec(msg.pose)
-            self.recv_leader[comp_name] = vec
-            payload = {
-                "kind": "leader_pose",
-                "name": comp_name,
-                "timestamp": self._stamp_to_sec(msg),
-                "values": vec,
-            }
-            topic = f"leader/{comp_name}"
-            self._send_zmq(topic, payload)
+            ts = self._stamp_to_sec(msg)
+            with self.lock:
+                self.recv_leader[comp_name] = (vec, "leader_pose", ts)
         except Exception as e:
             logger.error(f"[Bridge] PoseStamped callback error (leader:{comp_name}): {e}")
 
-
+    # ---------- Odometry ----------
 
     def _odom_to_vec(self, msg: Odometry):
         return np.array(
@@ -317,38 +344,79 @@ class RealmanRos1ZmqBridge:
     def _odom_callback_follower(self, comp_name: str, msg: Odometry):
         try:
             vec = self._odom_to_vec(msg)
-            self.recv_follower[comp_name] = vec
-            payload = {
-                "kind": "follower_odom",
-                "name": comp_name,
-                "timestamp": self._stamp_to_sec(msg),
-                "values": vec,
-            }
-            topic = f"follower/{comp_name}"
-            self._send_zmq(topic, payload)
+            ts = self._stamp_to_sec(msg)
+            with self.lock:
+                self.recv_follower[comp_name] = (vec, "follower_odom", ts)
         except Exception as e:
             logger.error(f"[Bridge] Odometry callback error (follower:{comp_name}): {e}")
 
     def _odom_callback_leader(self, comp_name: str, msg: Odometry):
         try:
             vec = self._odom_to_vec(msg)
-            self.recv_leader[comp_name] = vec
-            payload = {
-                "kind": "leader_odom",
-                "name": comp_name,
-                "timestamp": self._stamp_to_sec(msg),
-                "values": vec,
-            }
-            topic = f"leader/{comp_name}"
-            self._send_zmq(topic, payload)
+            ts = self._stamp_to_sec(msg)
+            with self.lock:
+                self.recv_leader[comp_name] = (vec, "leader_odom", ts)
         except Exception as e:
             logger.error(f"[Bridge] Odometry callback error (leader:{comp_name}): {e}")
+
+    # ======================
+    # 轮询发送线程：每一轮所有话题各发一次
+    # ======================
+
+    def _send_loop(self, hz: float = 30.0):
+        period = 1.0 / float(hz)
+
+        while not rospy.is_shutdown() and self.running:
+            # 拍快照，减小锁持有时间
+            with self.lock:
+                images = dict(self.recv_images)
+                follower = dict(self.recv_follower)
+                leader = dict(self.recv_leader)
+
+            # 1) cameras
+            for cam_name, (frame, ts) in images.items():
+                payload = {
+                    "kind": "camera",
+                    "name": cam_name,
+                    "timestamp": ts,
+                    "frame": frame,
+                }
+                topic = f"camera/{cam_name}"
+                # print(topic)
+                self._send_zmq(topic, payload)
+
+            # 2) follower
+            for comp_name, (vec, kind, ts) in follower.items():
+                payload = {
+                    "kind": kind,
+                    "name": comp_name,
+                    "timestamp": ts,
+                    "values": vec,
+                }
+                topic = f"follower/{comp_name}"
+                # print(topic)
+                self._send_zmq(topic, payload)
+
+            # 3) leader
+            for comp_name, (vec, kind, ts) in leader.items():
+                payload = {
+                    "kind": kind,
+                    "name": comp_name,
+                    "timestamp": ts,
+                    "values": vec,
+                }
+                topic = f"leader/{comp_name}"
+                # print(topic)
+                self._send_zmq(topic, payload)
+
+            time.sleep(period)
 
 
 def main():
     bridge = RealmanRos1ZmqBridge()
     logger.info("RealmanRos1ZmqBridge running ...")
     rospy.spin()
+    bridge.running = False
     logger.info("RealmanRos1ZmqBridge stopped.")
 
 
